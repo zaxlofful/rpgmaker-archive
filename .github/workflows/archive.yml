@@ -1,0 +1,50 @@
+name: Archive Forum
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forum-archiver
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+
+      - name: Restore state cache
+        uses: actions/cache@v4
+        with:
+          path: state.db
+          key: ${{ runner.os }}-forum-archive-state-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-forum-archive-state-
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Run archiver
+        env:
+          IA_KEY: ${{ secrets.IA_KEY }}
+        run: |
+          go run ./cmd/archiver run \
+            --db state.db \
+            --crawl-rate 2.0 \
+            --log-level info
+
+      - name: Show status
+        run: go run ./cmd/archiver status --db state.db
