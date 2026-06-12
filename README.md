@@ -52,5 +52,7 @@ Queue state is persisted in SQLite (`urls` + `crawl_state`) and can be resumed a
 Workflow: `.github/workflows/archive.yml`
 
 - supports manual trigger (`workflow_dispatch`)
-- runs every 30 minutes (`schedule`)
+- runs hourly (`schedule`)
+- builds once per run and reuses the compiled binary for `run` and `status`
+- bounds each archive execution to 45 minutes to control GitHub Actions minute usage
 - restores and updates `state.db` using GitHub Actions cache keys, so progress survives between runs
