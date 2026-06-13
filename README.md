@@ -153,4 +153,4 @@ python -m py_compile scripts/*.py
 
 ## License
 
-MIT
+GPL v3 [LICENSE]
