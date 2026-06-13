@@ -1,0 +1,775 @@
+# GitHub Copilot Prompt: RPG Maker Forum Preservation Platform
+
+## Context
+
+The official RPG Maker forum at `https://forums.rpgmakerweb.com` is shutting down permanently on December 11, 2026. The forum goes read-only on June 18, 2026.
+
+Gotcha Gotcha Games, a Kadokawa subsidiary, has confirmed there will be no official archive or backup.
+
+The forum runs XenForo 2 and contains 14 years of tutorials, plugins, resources, troubleshooting guides, assets, and community knowledge.
+
+The objective is to build a preservation platform, not merely a one-shot crawler.
+
+The system must:
+
+1. Discover every archive-relevant URL on the forum.
+2. Maintain a permanent, Git-trackable inventory.
+3. Allow community review of what has and has not been captured.
+4. Submit missing URLs to the Internet Archive.
+5. Avoid duplicate submissions when a URL already exists in the Wayback Machine.
+6. Support distributed community archiving through sharding.
+7. Resume safely across GitHub Actions runs.
+
+---
+
+# Repository Name
+
+Create a complete GitHub repository named:
+
+`rpgmaker-forum-preservation`
+
+---
+
+# Critical Architecture Requirement
+
+Split the project into two independent systems:
+
+## 1. Discovery System
+
+Implemented in Go.
+
+Responsible for:
+
+* Crawling `https://forums.rpgmakerweb.com`
+* Discovering URLs
+* Classifying XenForo URL types
+* Expanding pagination
+* Maintaining crawl checkpoints
+* Writing discovered URLs to Git-trackable JSONL inventory files
+
+The discovery system must never submit URLs to the Internet Archive.
+
+## 2. Submission System
+
+Implemented in Python.
+
+Responsible for:
+
+* Reading the JSONL inventory
+* Computing pending work
+* Checking whether each URL already exists in the Wayback Machine
+* Submitting missing URLs through WaybackPy
+* Recording archive results
+* Recording permanent failures
+
+The submission system must never crawl the forum.
+
+---
+
+# Persistent State Requirement
+
+Do not use SQLite.
+
+Do not use any binary database.
+
+Do not use GitHub cache as authoritative state.
+
+Do not use GitHub artifacts as authoritative state.
+
+All durable state must be stored in Git-trackable JSON or JSONL files.
+
+The repository must remain inspectable, forkable, auditable, and recoverable using only Git.
+
+---
+
+# Repository Structure
+
+```text
+rpgmaker-forum-preservation/
+├── .github/
+│   └── workflows/
+│       ├── crawl.yml
+│       └── archive.yml
+├── cmd/
+│   └── crawler/
+│       └── main.go
+├── internal/
+│   ├── crawler/
+│   │   ├── crawler.go
+│   │   └── xenforo.go
+│   ├── inventory/
+│   │   ├── inventory.go
+│   │   └── jsonl.go
+│   └── report/
+│       └── report.go
+├── scripts/
+│   ├── submit.py
+│   └── status.py
+├── inventory/
+│   ├── discovered_urls.jsonl
+│   ├── archived_urls.jsonl
+│   ├── failed_urls.jsonl
+│   ├── excluded_urls.jsonl
+│   └── crawl_checkpoints.json
+├── go.mod
+├── go.sum
+├── requirements.txt
+├── .gitignore
+└── README.md
+```
+
+---
+
+# Go Discovery Application
+
+## Language and dependencies
+
+Use:
+
+* Go 1.22+
+* `github.com/PuerkitoBio/goquery`
+* `github.com/spf13/cobra`
+* `golang.org/x/time/rate`
+
+Do not use SQLite.
+
+Do not use `modernc.org/sqlite`.
+
+Do not use any binary persistent store.
+
+---
+
+# Go CLI
+
+Binary name:
+
+`crawler`
+
+Commands:
+
+```text
+crawler crawl
+crawler status
+```
+
+Flags:
+
+```text
+--inventory-dir PATH       Path to inventory directory, default inventory/
+--crawl-rate FLOAT         Seconds between forum requests, default 2.0
+--log-level STRING         debug | info | warn | error, default info
+--max-runtime-minutes INT  Stop cleanly after this many minutes, default 335
+```
+
+---
+
+# XenForo 2 URL Patterns
+
+Only enqueue URLs whose host is:
+
+`forums.rpgmakerweb.com`
+
+Strip query parameters and fragments.
+
+Normalize URLs before writing them.
+
+Recognize and classify:
+
+| Type       | Pattern                         | Priority |
+| ---------- | ------------------------------- | -------- |
+| thread     | `/threads/<slug>.<id>/`         | 1        |
+| thread     | `/threads/<slug>.<id>/page-<n>` | 1        |
+| attachment | `/attachments/<slug>.<id>/`     | 1        |
+| forum      | `/forums/<slug>.<id>/`          | 2        |
+| forum      | `/forums/<slug>.<id>/page-<n>`  | 2        |
+| category   | `/categories/<slug>.<id>/`      | 2        |
+| member     | `/members/<slug>.<id>/`         | 3        |
+
+---
+
+# Crawler Behavior
+
+Start at:
+
+`https://forums.rpgmakerweb.com/`
+
+For each page:
+
+1. Fetch HTML.
+2. Parse with goquery.
+3. Extract every `<a href>`.
+4. Normalize discovered URLs.
+5. Classify matching XenForo URLs.
+6. Append newly discovered URLs to `inventory/discovered_urls.jsonl`.
+7. Update `inventory/crawl_checkpoints.json`.
+
+For each forum or category base URL:
+
+1. Fetch the base page.
+2. Determine total pagination count.
+3. Enqueue all page variants.
+4. Harvest thread, attachment, and member links from every page.
+
+For each thread base URL:
+
+1. Fetch page 1.
+2. Determine total pagination count.
+3. Enqueue all thread page variants.
+
+Pagination detection must check:
+
+* `[data-last-page]`
+* last `<li>` inside `.pageNav-main`
+* `input.pageNav-jump[max]`
+
+Respect `--crawl-rate` between every outbound request.
+
+Set User-Agent:
+
+```text
+RPGMakerForumPreservation/1.0 (community archiving before Dec-2026 closure; +https://web.archive.org)
+```
+
+The crawler must stop cleanly before timeout and resume later.
+
+---
+
+# JSONL Inventory Format
+
+## discovered_urls.jsonl
+
+This is the canonical URL inventory.
+
+Every discovered URL must appear exactly once.
+
+URLs are never removed.
+
+Example:
+
+```json
+{"url":"https://forums.rpgmakerweb.com/threads/example.12345/","url_type":"thread","priority":1,"first_discovered":"2026-06-12T10:20:00Z","last_seen":"2026-06-12T10:20:00Z","status":"pending"}
+```
+
+Status values:
+
+```text
+pending
+archived
+failed
+excluded
+```
+
+If a URL is rediscovered, update its `last_seen` logically by rewriting the compacted JSONL file safely.
+
+The inventory writer must be atomic:
+
+1. Write to a temp file.
+2. fsync if practical.
+3. Rename into place.
+
+Deduplicate by normalized URL.
+
+Sort output deterministically by:
+
+1. priority ascending
+2. url_type
+3. url
+
+---
+
+## archived_urls.jsonl
+
+Append-only archive ledger.
+
+Example:
+
+```json
+{"url":"https://forums.rpgmakerweb.com/threads/example.12345/","archive_url":"https://web.archive.org/web/20260612104500/https://forums.rpgmakerweb.com/threads/example.12345/","archive_timestamp":"20260612104500","archived_at":"2026-06-12T10:45:00Z","method":"waybackpy","already_present":false}
+```
+
+If the URL was already present in the Wayback Machine, use:
+
+```json
+"already_present": true
+```
+
+---
+
+## failed_urls.jsonl
+
+Append-only failure ledger.
+
+Example:
+
+```json
+{"url":"https://forums.rpgmakerweb.com/threads/example.12345/","attempts":3,"last_error":"HTTP 500","failed_at":"2026-06-12T11:00:00Z"}
+```
+
+A URL should only be written here after exhausting retry policy.
+
+---
+
+## excluded_urls.jsonl
+
+Append-only exclusion ledger.
+
+Use for URLs intentionally skipped.
+
+Example:
+
+```json
+{"url":"https://forums.rpgmakerweb.com/members/example.123/","reason":"excluded by policy","excluded_at":"2026-06-12T11:00:00Z"}
+```
+
+---
+
+## crawl_checkpoints.json
+
+Stores resumable crawler state.
+
+Example:
+
+```json
+{
+  "queue": [
+    "https://forums.rpgmakerweb.com/forums/example.1/"
+  ],
+  "visited": [
+    "https://forums.rpgmakerweb.com/"
+  ],
+  "updated_at": "2026-06-12T11:00:00Z"
+}
+```
+
+The crawler must be able to resume from this file after interruption.
+
+---
+
+# Pending Work Computation
+
+Do not maintain a separate pending file.
+
+Pending URLs are computed dynamically:
+
+```text
+pending = discovered_urls
+          - archived_urls
+          - failed_urls
+          - excluded_urls
+```
+
+This prevents synchronization drift.
+
+---
+
+# Python Submission System
+
+Use Python 3.11+.
+
+Use WaybackPy for all Wayback Machine interactions.
+
+Dependency:
+
+```text
+waybackpy
+```
+
+Place dependencies in:
+
+`requirements.txt`
+
+Example:
+
+```text
+waybackpy
+```
+
+---
+
+# Submission Script
+
+File:
+
+`scripts/submit.py`
+
+CLI flags:
+
+```text
+--inventory-dir PATH       default inventory/
+--ia-key STRING            optional Internet Archive key
+--max-runtime-minutes INT  default 335
+--rate-seconds FLOAT       default 2.5 unauthenticated, 0.35 authenticated
+--max-attempts INT         default 3
+--shard-count INT          optional
+--shard-index INT          optional
+--log-level STRING         debug | info | warn | error
+```
+
+The script must also read `IA_KEY` from the environment.
+
+---
+
+# WaybackPy Requirements
+
+Use WaybackPy, from GitHub project:
+
+`akamhy/waybackpy`
+
+Do not hand-roll Internet Archive Save Page Now HTTP API calls unless WaybackPy lacks required functionality.
+
+WaybackPy must be used for:
+
+* Existing capture lookup
+* Availability checking
+* Save Page Now submission
+* Archive URL retrieval where possible
+
+---
+
+# Archive Verification Flow
+
+For each pending URL:
+
+1. Normalize URL.
+2. Apply shard filter if enabled.
+3. Check whether the URL already exists in the Wayback Machine using WaybackPy.
+4. If already archived:
+
+   * Append a record to `archived_urls.jsonl`.
+   * Set `already_present: true`.
+   * Skip submission.
+5. If not archived:
+
+   * Submit URL using WaybackPy.
+   * Append success to `archived_urls.jsonl`.
+6. If submission fails:
+
+   * Retry according to policy.
+   * After max attempts, append to `failed_urls.jsonl`.
+
+The system must avoid unnecessary Save Page Now submissions.
+
+---
+
+# Distributed Community Archiving
+
+Support deterministic sharding.
+
+Flags:
+
+```text
+--shard-count N
+--shard-index X
+```
+
+Rules:
+
+* Hash the normalized URL.
+* Compute `hash(url) % shard_count`.
+* Process only URLs whose computed shard equals `shard_index`.
+
+This allows multiple forks or runners to process different URL subsets without intentional overlap.
+
+Example:
+
+```text
+Fork A: --shard-count 10 --shard-index 0
+Fork B: --shard-count 10 --shard-index 1
+Fork C: --shard-count 10 --shard-index 2
+```
+
+---
+
+# Rate Limiting
+
+Unauthenticated:
+
+```text
+1 request every 2.5 seconds
+```
+
+Authenticated:
+
+```text
+1 request every 0.35 seconds
+```
+
+If WaybackPy exposes retry or rate-limit behavior, use it where appropriate.
+
+If a 429-like rate-limit condition is detected:
+
+* Sleep according to retry metadata if available.
+* Otherwise sleep 120 seconds.
+* Continue safely.
+
+---
+
+# GitHub Actions Workflows
+
+Create two workflows.
+
+---
+
+## .github/workflows/crawl.yml
+
+Purpose:
+
+Discovery only.
+
+Triggers:
+
+```yaml
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */12 * * *'
+  push:
+    branches: [ main ]
+```
+
+Requirements:
+
+```yaml
+permissions:
+  contents: write
+
+concurrency:
+  group: crawl-inventory
+  cancel-in-progress: false
+```
+
+Job:
+
+```yaml
+runs-on: ubuntu-latest
+timeout-minutes: 340
+```
+
+Steps:
+
+1. Checkout repository.
+2. Set up Go 1.22.
+3. Build crawler.
+4. Run crawler with `--max-runtime-minutes 335`.
+5. Commit updated inventory files.
+
+Commit command:
+
+```yaml
+- name: Commit updated inventory
+  run: |
+    git config user.name  "github-actions[bot]"
+    git config user.email "github-actions[bot]@users.noreply.github.com"
+    git add inventory/
+    git diff --staged --quiet || git commit -m "chore: update crawl inventory [skip ci]"
+    git push
+```
+
+---
+
+## .github/workflows/archive.yml
+
+Purpose:
+
+Submission only.
+
+Triggers:
+
+```yaml
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+  push:
+    branches: [ main ]
+```
+
+Requirements:
+
+```yaml
+permissions:
+  contents: write
+
+concurrency:
+  group: archive-inventory
+  cancel-in-progress: false
+```
+
+Job:
+
+```yaml
+runs-on: ubuntu-latest
+timeout-minutes: 340
+```
+
+Steps:
+
+1. Checkout repository.
+2. Set up Python 3.11.
+3. Install requirements.
+4. Run `scripts/submit.py`.
+5. Commit updated archive ledgers.
+
+Run step:
+
+```yaml
+- name: Submit pending URLs
+  env:
+    IA_KEY: ${{ secrets.IA_KEY }}
+  run: |
+    python scripts/submit.py \
+      --inventory-dir inventory \
+      --max-runtime-minutes 335
+```
+
+Commit step:
+
+```yaml
+- name: Commit archive progress
+  run: |
+    git config user.name  "github-actions[bot]"
+    git config user.email "github-actions[bot]@users.noreply.github.com"
+    git add inventory/
+    git diff --staged --quiet || git commit -m "chore: update archive ledger [skip ci]"
+    git push
+```
+
+---
+
+# Status Reporting
+
+Create:
+
+`scripts/status.py`
+
+It must print:
+
+```text
+── RPG Maker Forum Preservation — Status ─────────────────────
+  Total URLs discovered :   142,381
+  ✓ Archived            :    98,210
+  ⏳ Pending             :    41,923
+  ✗ Failed              :     2,248
+  ⊘ Excluded            :         0
+  Progress              : [████████████████████░░░░░░░░░░░░░░░░░░░░] 68.9%
+
+  By type:
+    thread              :  81,004 /  95,230 archived
+    forum               :   8,100 /   9,400 archived
+    attachment          :   6,300 /   8,100 archived
+    category            :     812 /   1,051 archived
+    member              :   2,994 /  28,600 archived
+──────────────────────────────────────────────────────────────
+```
+
+---
+
+# README Requirements
+
+The README must include:
+
+* One-paragraph summary
+* Urgency callout with read-only and shutdown dates
+* Explanation of why the inventory is Git-trackable JSONL
+* Explanation that SQLite is intentionally not used
+* Local crawl instructions
+* Local submission instructions
+* WaybackPy explanation
+* Internet Archive key explanation
+* GitHub Actions setup
+* Fork-and-run instructions
+* Sharding instructions for distributed community archival
+* Architecture diagram showing discovery and submission separation
+* Status example
+* License: MIT
+
+---
+
+# Tests
+
+Write unit tests for:
+
+## Go
+
+* XenForo URL classification
+* URL normalization
+* Pagination extraction
+* JSONL inventory deduplication
+* Crawl checkpoint load/save
+
+## Python
+
+* Pending URL computation
+* Archived URL subtraction
+* Failed URL subtraction
+* Excluded URL subtraction
+* Shard assignment
+* JSONL append behavior
+* WaybackPy interaction mocked
+
+---
+
+# Code Quality Requirements
+
+Go:
+
+```text
+go test ./...
+go vet ./...
+```
+
+Python:
+
+```text
+python -m unittest discover
+python -m py_compile scripts/*.py
+```
+
+All exported Go functions and types must have doc comments.
+
+All JSON writes must be atomic where files are rewritten.
+
+Append-only JSONL ledgers must flush safely.
+
+---
+
+# .gitignore Requirements
+
+Ignore:
+
+```text
+crawler
+*.test
+__pycache__/
+.pytest_cache/
+.venv/
+```
+
+Do not ignore:
+
+```text
+inventory/*.jsonl
+inventory/*.json
+```
+
+Inventory files must be committed.
+
+---
+
+# Success Criteria
+
+After implementation:
+
+1. `go run ./cmd/crawler crawl` discovers forum URLs and updates `inventory/discovered_urls.jsonl`.
+2. `python scripts/submit.py` reads the inventory and archives pending URLs through WaybackPy.
+3. Existing Wayback captures are detected and skipped.
+4. Archive results are written to `archived_urls.jsonl`.
+5. Permanent failures are written to `failed_urls.jsonl`.
+6. GitHub Actions has separate crawl and archive workflows.
+7. The project can run indefinitely through scheduled workflows.
+8. The project can be forked by community members.
+9. Sharding allows distributed archiving without intentional overlap.
+10. No SQLite or binary database is required.
+11. The JSONL inventory itself is a durable preservation artifact.
+
+Also, make sure to generate all types of AGENTS files for future runs. After everything else.

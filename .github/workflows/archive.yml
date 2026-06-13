@@ -1,0 +1,47 @@
+name: Archive Pending URLs
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: archive-inventory
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Submit pending URLs
+        env:
+          IA_KEY: ${{ secrets.IA_KEY }}
+        run: |
+          python scripts/submit.py \
+            --inventory-dir inventory \
+            --max-runtime-minutes 335
+
+      - name: Commit archive progress
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add inventory/
+          git diff --staged --quiet || git commit -m "chore: update archive ledger [skip ci]"
+          git push
