@@ -1,0 +1,45 @@
+name: Crawl Forum Inventory
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */12 * * *'
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: crawl-inventory
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Build crawler
+        run: go build -o crawler ./cmd/crawler
+
+      - name: Run crawler
+        run: |
+          ./crawler crawl \
+            --inventory-dir inventory \
+            --max-runtime-minutes 335
+
+      - name: Commit updated inventory
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add inventory/
+          git diff --staged --quiet || git commit -m "chore: update crawl inventory [skip ci]"
+          git push
